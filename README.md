@@ -1,83 +1,85 @@
 # Figma Design MCP
 
-从 Figma 设计稿提取前端样式、设计 Token、图层树和导出切图的本地工具链，基于 [OpenCLI](https://github.com/jackwener/opencli) 适配器实现，提供专为 Claude Code、Cursor 和 AI Agent 打造的 MCP 插件服务。
+English | [简体中文](README.zh-CN.md)
 
-## 功能特性
+A local toolchain for extracting frontend styles, design tokens, layer trees, and assets from Figma designs. Built on [OpenCLI](https://github.com/jackwener/opencli) adapters and exposed as an MCP server for Claude Code, Cursor, and other AI agents.
 
-- **工作区自适应与无死锁技术栈绑定**：自动探测宿主前端工程的 `package.json` 与配置文件，智能自适应当前工程的框架（Vue 3、Nuxt、React、Next.js、uni-app、Svelte 等）与样式引擎（UnoCSS、Tailwind CSS 或标准 CSS）。
-- **通用标准 CSS 声明输出 (`css`)**：为每一个节点提供框架无关的标准 CSS 属性键值对字典（`display`, `flex-direction`, `gap`, `padding`, `border-radius`, `box-shadow` 等），任何 CSS/SCSS/LESS/CSS Modules 或原生内联样式均可开箱即用。
-- **自适应 Utility 实用类 (`classes`)**：根据目标工程的样式方案自动生成最契合的类名列表（Tailwind 任意值规范 `gap-[20px]`，或 UnoCSS 标度规范 `gap-20px`）。
-- **设计稿元数据解析**：快速获取 Figma 文件的标题、画框列表、页面数量及更新时间。
-- **页面与画框检索**：一览文件内的 Page (Canvas) 和顶级 Frame，或列出 Figma 项目下的所有文件。
-- **图层结构树提取**：导出完整或指定深度的图层树，支持挂载节点计算样式、标准 CSS 声明与文本内容。
-- **大响应体积控制**：图层树默认使用紧凑样式模式（不再重复输出 `css`/`unocss`、省略空值），纯矢量图标子树自动折叠为 `childCount`；超过约 30K 字符改用单行 JSON，超过 70K 字符自动降级为骨架摘要并附带 `truncated` 提示。
-- **批量节点样式**：一次请求获取多个节点的样式；`layers` 支持按节点类型与名称关键字过滤；`style`/`tree` 可按需内联 Dev Mode 标注。
-- **设计 Token 提取**：自动聚合并去重设计稿中的颜色色板、字号阶梯、字重列表、圆角规格以及常用间距。
-- **资源与切图下载**：通过 Figma API 直接导出指定节点的 SVG 矢量文件、PNG/JPG 位图（支持自定义缩放倍数）或提取图片填充原图。
-- **评论与节点需求点提取**：获取设计稿与 Dev Mode 下的图钉评论（包含对应节点 `nodeId`、内部相对坐标 `nodeOffset`、画布全局坐标、评论作者及回复线程，支持筛选未解决项）。
-- **本地项目索引与节点缓存**：在前端工程的 `.figma-mcp/` 中保存设计稿索引，以及节点样式和图层树，减少重复请求。
+## Features
 
-## OpenCLI 命令一览
+- **Workspace-Adaptive Stack Detection**: Automatically inspects your target frontend project's `package.json` and config files to detect its framework (Vue 3, Nuxt, React, Next.js, uni-app, Svelte, etc.) and styling engine (UnoCSS, Tailwind CSS, or standard CSS).
+- **Universal CSS Declarations (`css`)**: Outputs framework-agnostic standard CSS property dictionaries (`display`, `flex-direction`, `gap`, `padding`, `border-radius`, `box-shadow`, etc.) for every node—ready for CSS/SCSS/LESS/CSS Modules or inline styles.
+- **Adaptive Utility Classes (`classes`)**: Generates utility classes tailored to the target project's styling engine (e.g., Tailwind arbitrary values `gap-[20px]` or UnoCSS shortcuts `gap-20px`).
+- **Design Metadata**: Quickly retrieve a Figma file's title, frame list, page count, and last modified timestamp.
+- **Pages & Frames Discovery**: List all pages (canvases) and top-level frames in a Figma file, or list all files in a Figma project.
+- **Layer Tree Extraction**: Export full or depth-limited layer trees with computed node styles, standard CSS declarations, and text content.
+- **Payload Size Controls**: Layer trees default to `compact` style mode (avoiding duplicate `css`/`unocss` keys and omitting null values) and collapse pure vector/icon subtrees to `childCount`. MCP responses switch to single-line JSON above 30K chars and degrade to a structural skeleton with `truncated: true` above 70K chars.
+- **Batch Node Styles & Inline Annotations**: Fetch styles for multiple nodes in one call; filter `layers` by node type and name keyword; optionally inline Dev Mode annotations on `style` and `tree`.
+- **Design Token Extraction**: Automatically aggregates and deduplicates color palettes, font sizes, font weights, border radii, and spacing scales.
+- **Asset & Slice Downloads**: Export SVG vectors, PNG/JPG bitmaps (with configurable scale), or raw image fills for specific nodes via the Figma API.
+- **Comments & Pin Context**: Fetch design and Dev Mode pin comments—including target `nodeId`, relative `nodeOffset`, canvas coordinates, author, and reply threads—with optional unresolved filtering.
+- **Local Project Index & Node Cache**: Stores design catalogs, node styles, and layer trees under `<workspace>/.figma-mcp/` to avoid redundant API requests.
+
+## OpenCLI Commands
 
 ```bash
-# 1. 设计稿元数据（标题、页面数、画框数）
+# 1. Design metadata (title, page count, frame count)
 opencli figma design <url> -f json
 
-# 2. 页面/文件/画框列表
+# 2. Pages, frames, or project files
 opencli figma pages <url> -f json
 
-# 3. 扁平图层列表（支持类型与名称过滤）
+# 3. Flattened layer list (supports type and name filters)
 opencli figma layers <url> --frame "1:2" --types INSTANCE,TEXT --query "button" --limit 50 -f json
 
-# 4. 单个或批量节点的样式与实用类
+# 4. Single or batch node styles and utility classes
 opencli figma style <url> --node "1:2" -f json
 opencli figma style <url> --nodes "1:2,1:3" --include-annotations -f json
 
-# 5. 图层树（紧凑样式为默认；可设深度、展开矢量、输出完整样式）
+# 5. Layer tree (compact style by default; configurable depth, vector expansion, full style)
 opencli figma tree <url> --frame "1:2" --with-style --max-depth 6 -f json
 opencli figma tree <url> --frame "1:2" --with-style --style-mode full --expand-vectors -f json
 
-# 6. 提取设计 Token（颜色、字号、圆角、间距等）
+# 6. Design tokens (colors, font sizes, radii, spacing, etc.)
 opencli figma tokens <url> -f json
 
-# 7. 下载节点切图或矢量素材 (支持 svg / png / jpg / image)
+# 7. Download node renders or image fills (svg / png / jpg / pdf / image)
 opencli figma asset <url> --node "1:2" --type svg --out ./assets -f json
 
-# 8. 获取评论（支持按节点过滤、筛选未解决）
+# 8. Comments (filter by node and unresolved status)
 opencli figma comments <url> --node "1:2" --unresolved-only -f json
 
-# 9. 获取 Dev Mode 标注（按节点分组，含图层路径与锚定属性）
+# 9. Dev Mode annotations (grouped by node with layer path and pinned properties)
 opencli figma annotations <url> [--node "1:2"] -f json
 ```
 
-## 安装与配置
+## Installation & Configuration
 
-### 1. 安装依赖与链接适配器
+### 1. Install Dependencies & Link Adapters
 
 ```bash
 cd figma-design-mcp
-pnpm install     # postinstall 会自动创建符号链接到 ~/.opencli/clis/figma/
-pnpm run status  # 查看链接状态
+pnpm install     # postinstall automatically symlinks adapters to ~/.opencli/clis/figma/
+pnpm run status  # check symlink status
 ```
 
-也可以使用 `npm install`。
+`npm install` also works.
 
-### 2. 配置 Figma 访问凭证 (Token)
+### 2. Configure Your Figma Access Token
 
-本插件采用 `Strategy.PUBLIC` 纯 HTTP API 架构，完全无需启动 Chrome 浏览器，秒级极速响应。
+The adapters use OpenCLI's `Strategy.PUBLIC` pure HTTP architecture—no Chrome browser required.
 
-支持多种凭证获取方式（按优先级降序）：
+Tokens are resolved in the following order of precedence:
 
-1. **命令行参数**：`--token <your_token>`
-2. **环境变量**：设置 `FIGMA_TOKEN` 或 `FIGMA_ACCESS_TOKEN`（推荐在 `~/.bashrc`、`~/.zshrc` 或当前前端项目 `.env` 中配置）
-3. **本地文件**：保存在 `~/.figma/token` 中
+1. **CLI flag**: `--token <your_token>`
+2. **Environment variable**: `FIGMA_TOKEN` or `FIGMA_ACCESS_TOKEN` (in your shell profile or project `.env`)
+3. **Local token file**: `~/.figma/token`
 
-> **如何获取 Figma Personal Access Token**：
-> 1. 打开 Figma 并在右上角点击头像 -> **Settings**（或直接访问 `https://www.figma.com/settings`）。
-> 2. 进入 **Security** 标签页，找到 **Personal access tokens**。
-> 3. 点击 **Generate new token**，名称随意填写并复制生成的 Token。
+> **How to create a Figma Personal Access Token**:
+> 1. Open Figma, click your avatar in the top-right -> **Settings** (or visit `https://www.figma.com/settings`).
+> 2. Go to the **Security** tab and locate **Personal access tokens**.
+> 3. Click **Generate new token**, give it a name, and copy the generated token.
 
-## 工作原理
+## How It Works
 
 ```text
 Claude Code / AI Agent
@@ -86,70 +88,75 @@ Claude Code / AI Agent
        v
 figma-design-mcp (server.js)
        |
-       | 调用: opencli figma <command> ... -f json
+       | runs: opencli figma <command> ... -f json
        v
-OpenCLI Figma Adapters (Strategy.PUBLIC, 纯 HTTP 架构)
+OpenCLI Figma Adapters (Strategy.PUBLIC, pure HTTP)
        |
-       | 自动解析 URL 中的 fileKey 与 nodeId
-       | 读取 FIGMA_TOKEN (零浏览器开销、无头运行)
+       | parses fileKey & nodeId from URL
+       | reads FIGMA_TOKEN (zero browser overhead)
        v
 Figma REST API (api.figma.com/v1) & CDN
        |
-       | 返回原始文件 AST、节点属性、样式树
+       | returns raw document AST, node properties, style tree
        v
-样式标准化与 UnoCSS 映射引擎 -> 结构化 JSON 响应
+Style Normalizer & Utility-Class Engine -> Structured JSON
 ```
 
-## 项目结构
+## Project Structure
 
 ```text
 figma-design-mcp/
-├── package.json              # 依赖 @jackwener/opencli、MCP SDK、zod
-├── server.js                 # MCP stdio server，薄封装 opencli figma 命令
-├── sync-adapters.sh          # 符号链接同步管理脚本
-├── CLAUDE.md                 # 架构与命令参考
-├── README.md                 # 使用指南
-├── adapters/figma/           # OpenCLI Figma 适配器源码
-│   ├── shared.js             # API 请求、Token 获取、颜色/样式解析与 UnoCSS 转换
-│   ├── design.js             # figma design 命令
-│   ├── pages.js              # figma pages 命令
-│   ├── layers.js             # figma layers 命令
-│   ├── style.js              # figma style 命令
-│   ├── tree.js               # figma tree 命令
-│   ├── tokens.js             # figma tokens 命令
-│   ├── asset.js              # figma asset 命令
-│   ├── comments.js           # figma comments 命令
-│   └── annotations.js        # figma annotations 命令
-└── site/                     # 验证 fixtures 与说明文档
+├── package.json              # Depends on @jackwener/opencli, MCP SDK, zod
+├── server.js                 # MCP stdio server wrapping opencli figma commands
+├── cache.js                  # Local one-hour workspace cache for OpenCLI results
+├── sync-adapters.sh          # Adapter symlink helper script
+├── adapters.test.js          # Adapter & MCP server unit/integration tests
+├── cache.test.js             # Cache unit/integration tests
+├── CLAUDE.md                 # Architecture & command reference
+├── README.md                 # English guide
+├── README.zh-CN.md           # Chinese guide
+├── adapters/figma/           # OpenCLI Figma adapter sources
+│   ├── shared.js             # API client, token resolution, style & utility-class engine
+│   ├── design.js             # figma design command
+│   ├── pages.js              # figma pages command
+│   ├── layers.js             # figma layers command
+│   ├── style.js              # figma style command
+│   ├── tree.js               # figma tree command
+│   ├── tokens.js             # figma tokens command
+│   ├── asset.js              # figma asset command
+│   ├── comments.js           # figma comments command
+│   └── annotations.js        # figma annotations command
+└── site/                     # Verification fixtures & notes
     ├── notes.md
     └── verify/
 ```
 
-适配器通过符号链接映射到 `~/.opencli/clis/figma/`，修改 `adapters/figma/` 中的源码会立即生效。
+Adapters are symlinked to `~/.opencli/clis/figma/`, so edits in `adapters/figma/` take effect immediately.
 
-## 常用脚本
+## Common Scripts
 
 ```bash
-./sync-adapters.sh link      # 创建符号链接
-./sync-adapters.sh unlink    # 移除符号链接
-./sync-adapters.sh status    # 查看当前状态
+./sync-adapters.sh link      # Create symlinks
+./sync-adapters.sh unlink    # Remove symlinks
+./sync-adapters.sh status    # Inspect symlink status
 
 pnpm run link
 pnpm run unlink
 pnpm run status
-pnpm run check               # 检查 MCP server 语法
-pnpm run mcp                 # 以 stdio 方式启动 MCP server
+pnpm run check               # Syntax-check server.js
+pnpm test                    # Run test suite
+pnpm run mcp                 # Start MCP server over stdio
 ```
 
-## 在 Claude Code 中接入 MCP
+## Using with Claude Code
 
-在 Claude Code 中添加项目级或全局 MCP 服务：
+Register the MCP server at project or user scope:
 
 ```bash
 claude mcp add -s project figma -- node /path/to/figma-design-mcp/server.js
 ```
 
-查看或管理：
+Manage the registration:
 
 ```bash
 claude mcp list
@@ -157,38 +164,39 @@ claude mcp get figma
 claude mcp remove figma
 ```
 
-### 暴露的 MCP 工具
+### Exposed MCP Tools
 
-- `figma_get_design`: 获取设计稿元数据（标题、修改时间、页面数、画框数）。
-- `figma_detect_workspace`: 探测目标前端工程的框架与样式引擎。
-- `figma_list_pages`: 列出 Figma 文件中的页面/画框，或项目下的文件。
-- `figma_list_layers`: 列出指定画框或页面下的图层，可用 `types`（如 `["INSTANCE","TEXT"]`）与 `query` 关键字过滤。
-- `figma_get_node_style`: 获取节点样式（包含排版、色彩、圆角、阴影、自动布局和实用类）；传 `nodes: string[]` 可批量获取，`includeAnnotations` 可内联 Dev Mode 标注。
-- `figma_get_tree`: 获取图层树。`withStyle` 打开样式；`styleMode` 为 `compact`（默认，仅 `classes` 与未被类名表达的非空属性）或 `full`；`maxDepth` 缺省时整文件为 3、指定画框/`node-id` 为 99；`collapseVectors` 默认折叠纯矢量图标子树；超限响应自动改为紧凑 JSON 或骨架摘要。
-- `figma_extract_tokens`: 提取设计系统 Token（色板、字号、圆角、间距）。
-- `figma_download_asset`: 下载指定节点的切图、SVG 矢量图、PNG 位图或原图填充。
-- `figma_sync_project`: 将 Figma 页面索引同步写入前端工作区的 `.figma-mcp/catalog.json`。
-- `figma_search_designs`: 在前端工作区搜索设计稿或画框。
-- `figma_get_tree_by_name`: 根据设计稿或画框名称直接检索并获取对应的图层树（支持与 `figma_get_tree` 相同的 `styleMode`、`maxDepth`、`collapseVectors`、`includeAnnotations`）。
-- `figma_get_annotations`: 获取 Dev Mode 标注（设计师备注与锚定属性），按节点分组并附带图层路径。
+- `figma_get_design`: Fetch design metadata (title, last modified time, page count, frame count).
+- `figma_detect_workspace`: Detect the target frontend project's framework and styling engine.
+- `figma_list_pages`: List pages/frames in a Figma file, or files in a Figma project.
+- `figma_list_layers`: List flattened layers under a frame or file, with `types` (e.g. `["INSTANCE", "TEXT"]`) and `query` keyword filters.
+- `figma_get_node_style`: Fetch node styles (typography, colors, radii, shadows, auto-layout, CSS, and utility classes); pass `nodes: string[]` for batch queries and `includeAnnotations` to inline Dev Mode annotations.
+- `figma_get_tree`: Fetch a layer tree. Enable styles with `withStyle`; `styleMode` supports `compact` (default, emits `classes` plus unexpressed non-null properties) or `full`; `maxDepth` defaults to `3` for whole files and `99` when a frame/`node-id` is specified; `collapseVectors` collapses pure vector/icon subtrees by default; oversized responses automatically compact or degrade to a structural skeleton.
+- `figma_extract_tokens`: Extract design system tokens (color palettes, font sizes, font weights, radii, spacing).
+- `figma_download_asset`: Download SVG vectors, PNG/JPG/PDF renders, or raw image fills for a node.
+- `figma_get_comments`: Fetch comments with target node IDs, pin offsets, resolved status, and reply threads.
+- `figma_get_annotations`: Fetch Dev Mode annotations (designer notes and pinned properties) grouped by node with layer paths.
+- `figma_sync_project`: Sync Figma page/frame indexes into `<workspace>/.figma-mcp/catalog.json`.
+- `figma_search_designs`: Search synced designs or frames in a workspace.
+- `figma_get_tree_by_name`: Find a design or frame by name and return its layer tree (supports the same `styleMode`, `maxDepth`, `collapseVectors`, and `includeAnnotations` options as `figma_get_tree`).
 
-### 本地节点缓存
+### Local Node Cache
 
-`figma_get_node_style`、`figma_get_tree` 和 `figma_get_tree_by_name` 首次成功读取后，会自动将结果保存至前端项目的 `.figma-mcp/cache/`；相同请求在一小时内优先使用缓存。传入 `refresh: true` 可立即重新读取并更新缓存，删除该目录也可清除缓存。不同节点、查询选项和访问凭证分别缓存；失败结果不会缓存。
+`figma_get_node_style`, `figma_get_tree`, and `figma_get_tree_by_name` cache successful responses in `<workspace>/.figma-mcp/cache/` for one hour. Pass `refresh: true` to bypass the cache and update it, or delete that directory to clear cached entries. Different nodes, query options, and tokens are cached separately; failed calls are never cached.
 
-前两个工具建议始终传入前端工程根目录的绝对路径 `workspaceDir`；省略时使用 **MCP 服务进程的工作目录**，它不一定是当前编辑器打开的项目。`figma_get_tree_by_name` 必须传入 `workspaceDir`，并先通过 `figma_sync_project` 创建目录索引。
+Always pass the absolute frontend project root as `workspaceDir` for `figma_get_node_style` and `figma_get_tree` (when omitted, it defaults to the MCP server's working directory, which may differ from your active project). `figma_get_tree_by_name` requires `workspaceDir` and a prior `figma_sync_project` run.
 
-缓存含设计稿文本和样式等可能敏感的数据，请根据项目需求将 `.figma-mcp/` 加入前端工程的 `.gitignore`，不要提交到公开仓库。缓存是本地副本，不会自动感知 Figma 更新或权限撤销；需要最新结果时使用 `refresh: true`。
+Because cached files may contain design copy and styles, add `.figma-mcp/` to your frontend repository's `.gitignore` to avoid committing sensitive data. Cached entries are local snapshots and do not reflect upstream Figma edits or permission revocations until refreshed with `refresh: true`.
 
-## Claude Code 推荐前端还原工作流
+## Recommended Frontend Implementation Workflow
 
-1. **项目目录索引同步**：
-   在前端工程根目录下，调用 `figma_sync_project`，传入 Figma 设计稿链接与工作区绝对路径 `workspaceDir`。将自动生成 `.figma-mcp/catalog.json` 与 `.figma-mcp/aliases.json`。
-2. **检索目标设计稿**：
-   通过 `figma_search_designs` 或 `figma_get_tree_by_name`，按页面名称（如“个人中心”、“登录卡片”）直接定位画框。
-3. **获取结构与样式**：
-   获取到的节点数据中已包含结构、文本内容、Auto-layout 弹性布局参数以及预先计算好的 `classes` 实用类（UnoCSS/Tailwind）；样式不足时再对具体节点调用 `figma_get_node_style` 获取完整 `css` 声明。
-4. **高质量代码生成**：
-   Claude Code 结合前端技术栈（如 Vue 3 + UnoCSS + VueUse），以高还原度生成组件代码，无需手动丈量像素尺寸或换算十六进制色值。
-5. **下载矢量图标与切图**：
-   通过 `figma_download_asset`，指定对应图标或配图的 node ID，直接将 SVG/PNG 保存到前端工程的 `assets/` 目录中。
+1. **Sync the Design Catalog**:
+   Run `figma_sync_project` with your Figma URL and the frontend project's absolute `workspaceDir` to generate `.figma-mcp/catalog.json` and `.figma-mcp/aliases.json`.
+2. **Locate the Target Frame**:
+   Use `figma_search_designs` or `figma_get_tree_by_name` to jump straight to a screen or component by name.
+3. **Inspect Structure & Styles**:
+   Review node hierarchy, text content, auto-layout properties, and precomputed `classes` (UnoCSS/Tailwind); call `figma_get_node_style` when you need full `css` declarations for specific nodes.
+4. **Generate UI Code**:
+   Combine the extracted design data with your target stack (e.g., Vue 3 + UnoCSS + VueUse) without manually measuring pixels or converting colors.
+5. **Download Icons & Assets**:
+   Call `figma_download_asset` with the icon or image node ID to save SVG/PNG files directly into your project's `assets/` directory.
