@@ -1,6 +1,6 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, EmptyResultError } from '@jackwener/opencli/errors';
-import { parseFigmaUrl, getFigmaToken, fetchFigmaFile, fetchFigmaNodes, extractTree } from './shared.js';
+import { parseFigmaUrl, getFigmaToken, fetchFigmaDocument, extractTree } from './shared.js';
 
 cli({
   site: 'figma',
@@ -15,12 +15,15 @@ cli({
     { name: 'url', type: 'string', required: true, positional: true, help: 'Figma design URL or fileKey' },
     { name: 'frame', type: 'string', default: '', help: 'Filter tree by frame/page ID or name' },
     { name: 'with-style', type: 'boolean', default: false, help: 'Include normalized style data, CSS, and classes for every node' },
+    { name: 'style-mode', type: 'string', default: 'compact', help: 'Style detail level when --with-style is enabled: compact or full' },
     { name: 'style-type', type: 'string', default: 'auto', help: 'Styling engine: auto (detect from workspace), unocss, tailwind, or css' },
     { name: 'workspace', type: 'string', help: 'Target project root directory for auto-detecting framework & styling' },
     { name: 'max-depth', type: 'int', default: 99, help: 'Maximum child depth to include' },
+    { name: 'expand-vectors', type: 'boolean', default: false, help: 'Do not collapse pure vector/icon subtrees' },
+    { name: 'include-annotations', type: 'boolean', default: false, help: 'Inline Dev Mode annotations present on fetched nodes' },
     { name: 'token', type: 'string', help: 'Figma Personal Access Token' },
   ],
-  columns: ['id', 'name', 'type', 'x', 'y', 'width', 'height', 'text', 'style', 'css', 'classes', 'unocss', 'children'],
+  columns: ['id', 'name', 'type', 'x', 'y', 'width', 'height', 'text', 'style', 'css', 'classes', 'children'],
   func: async (args) => {
     const url = args.url;
     if (!url) throw new ArgumentError('url is required');
@@ -30,39 +33,29 @@ cli({
       throw new ArgumentError('--max-depth must be a non-negative integer');
     }
 
+    const styleMode = String(args['style-mode'] ?? args.styleMode ?? 'compact').toLowerCase();
+    if (styleMode !== 'compact' && styleMode !== 'full') {
+      throw new ArgumentError('--style-mode must be "compact" or "full"');
+    }
+
     const ids = parseFigmaUrl(url);
     if (!ids?.fileKey) throw new ArgumentError('Could not parse Figma file key from URL.');
 
-    const frameFilter = (args.frame || ids.nodeId || '').replace(/-/g, ':');
+    const frameFilter = args.frame || ids.nodeId || null;
     const token = getFigmaToken(args);
+    const rootData = await fetchFigmaDocument(ids.fileKey, frameFilter, token, {
+      nodeDepth: maxDepth < 99 ? maxDepth + 1 : undefined,
+      fileDepth: maxDepth < 99 ? maxDepth + 2 : undefined,
+    });
 
-    let rootData = null;
-
-    if (frameFilter && frameFilter.includes(':')) {
-      try {
-        const nodeData = await fetchFigmaNodes(ids.fileKey, frameFilter, token, {
-          depth: maxDepth < 99 ? maxDepth + 1 : undefined,
-        });
-        const targetNode = nodeData?.nodes?.[frameFilter]?.document;
-        if (targetNode) {
-          rootData = { document: { children: [targetNode] } };
-        }
-      } catch {
-        // Fall back to whole file fetch
-      }
-    }
-
-    if (!rootData) {
-      rootData = await fetchFigmaFile(ids.fileKey, token, {
-        depth: maxDepth < 99 ? maxDepth + 2 : undefined,
-      });
-    }
-
-    const tree = extractTree(rootData, frameFilter || null, {
+    const tree = extractTree(rootData, frameFilter, {
       withStyle: Boolean(args['with-style'] ?? args.withStyle),
+      styleMode,
       styleType: args['style-type'] || args.styleType || 'auto',
       workspaceDir: args.workspace || process.cwd(),
       maxDepth,
+      collapseVectors: !Boolean(args['expand-vectors'] ?? args.expandVectors),
+      includeAnnotations: Boolean(args['include-annotations'] ?? args.includeAnnotations),
     });
 
     if (tree.length === 0) {

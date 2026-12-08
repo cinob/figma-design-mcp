@@ -14,7 +14,7 @@ The architecture is OpenCLI-first:
 ```text
 Figma Page / REST API
   -> OpenCLI Figma adapter
-  -> structured JSON design/style/token output + UnoCSS classes
+  -> structured JSON design/style/token output + adaptive utility classes
   -> thin MCP server wrapper
   -> Claude Code / Cursor / other MCP clients
 ```
@@ -37,7 +37,7 @@ OpenCLI Figma Adapter (Strategy.PUBLIC, pure HTTP)
 Figma REST API & CDN
 ```
 
-The MCP server is a thin wrapper around OpenCLI commands. Token resolution, endpoint calls, data normalization, and UnoCSS utility mapping live in the OpenCLI layer. Zero browser overhead.
+The MCP server is a thin wrapper around OpenCLI commands. Token resolution, endpoint calls, data normalization, and utility-class mapping (UnoCSS/Tailwind/CSS) live in the OpenCLI layer. Zero browser overhead.
 
 ## Project Structure
 
@@ -49,7 +49,7 @@ figma-design-mcp/
 ├── server.js                 # MCP stdio server, thin wrapper around OpenCLI
 ├── sync-adapters.sh          # link/unlink adapters via symlinks
 ├── adapters/figma/           # adapter source code (symlinked to ~/.opencli/clis/figma/)
-│   ├── shared.js             # API client, URL parser, token resolution, style & UnoCSS generator
+│   ├── shared.js             # API client, URL parser, token resolution, style & utility-class generator
 │   ├── design.js             # opencli figma design
 │   ├── pages.js              # opencli figma pages
 │   ├── layers.js             # opencli figma layers
@@ -115,21 +115,24 @@ opencli figma pages <url> -f json
 
 ### `figma/layers`
 
-Purpose: return flattened layer data from a Figma design URL.
+Purpose: return flattened layer data from a Figma design URL, optionally filtered by node type and name. When `--frame` is a node ID, fetches just that node subtree and falls back to the whole file on failure.
 
 ```bash
-opencli figma layers <url> --frame 1:2 --limit 50 -f json
+opencli figma layers <url> --frame 1:2 --types INSTANCE,TEXT --query button --limit 50 -f json
 ```
+
+Filters (`--types`, `--query`) are applied before `--limit`.
 
 ### `figma/style`
 
-Purpose: return normalized style data (typography, colors, borders, layout, shadows) and generated UnoCSS classes for a specific node.
+Purpose: return normalized style data (typography, colors, borders, layout, shadows), CSS declarations, and generated utility classes for one or more nodes. `--nodes` accepts a comma-separated list; missing nodes become `{ id, error }` rows, and `EmptyResultError` is raised only when no node is found.
 
 ```bash
 opencli figma style <url> --node 1:2 -f json
+opencli figma style <url> --nodes 1:2,1:3 --include-annotations -f json
 ```
 
-Expected output shape:
+Expected output shape (per row; `classes` is the engine-adaptive array, `unocss` is a backward-compatible alias, `css` holds standard declarations):
 
 ```json
 [
@@ -156,7 +159,21 @@ Expected output shape:
       "alignItems": "center",
       "justifyContent": "center"
     },
-    "unocss": [
+    "css": {
+      "display": "flex",
+      "flex-direction": "row",
+      "gap": "8px",
+      "padding": "12px 16px",
+      "align-items": "center",
+      "justify-content": "center",
+      "border-radius": "8px",
+      "background-color": "#1677ff",
+      "color": "#ffffff",
+      "font-size": "16px",
+      "font-weight": 600,
+      "box-shadow": "0px 4px 12px 0px rgba(22, 119, 255, 0.25)"
+    },
+    "classes": [
       "flex",
       "gap-8px",
       "py-12px",
@@ -175,13 +192,22 @@ Expected output shape:
 
 ### `figma/tree`
 
-Purpose: return the full Figma layer tree, optionally including normalized style data and UnoCSS classes for every node.
+Purpose: return the full Figma layer tree, optionally including style data for every node.
+
+- `--style-mode compact` (default): emits `classes` (or `css` when the engine is `css`) plus only the non-null properties not already expressed by classes; no duplicate `css`/`classes`/`unocss` keys.
+- `--style-mode full`: emits `style`, `css`, and `classes` (nulls stripped).
+- `--max-depth`: default 99; deeper children are replaced with `childCount`.
+- `--expand-vectors`: keeps pure vector/icon subtrees; by default they collapse to `childCount` + `vectorCollapsed: true`.
+- `--include-annotations`: inlines Dev Mode annotations present on fetched nodes.
 
 ```bash
-opencli figma tree <url> --with-style -f json
+opencli figma tree <url> --frame 1:2 --with-style --max-depth 6 -f json
+opencli figma tree <url> --frame 1:2 --with-style --style-mode full --expand-vectors -f json
 ```
 
-Use this as the primary input for UI reproduction.
+Use this as the primary input for UI reproduction. `INSTANCE` nodes include `componentId` so repeated components can be deduplicated by callers.
+
+The MCP layer additionally guards response size: pretty JSON is used up to 30K chars, compact JSON above that, and trees over 70K chars are degraded to a structural skeleton with `truncated: true` (see `formatTreePayload` in `shared.js`).
 
 ### `figma/tokens`
 
@@ -228,10 +254,11 @@ claude mcp add -s project figma -- node ./server.js
 Exposed tools:
 
 - `figma_get_design`
+- `figma_detect_workspace`
 - `figma_list_pages`
-- `figma_list_layers`
-- `figma_get_node_style`
-- `figma_get_tree`
+- `figma_list_layers` (`types`, `query` filters)
+- `figma_get_node_style` (`node` or batch `nodes`, `includeAnnotations`)
+- `figma_get_tree` (`styleMode`, `maxDepth`, `collapseVectors`, `includeAnnotations`)
 - `figma_extract_tokens`
 - `figma_download_asset`
 - `figma_get_comments`
@@ -240,4 +267,4 @@ Exposed tools:
 - `figma_search_designs`
 - `figma_get_tree_by_name`
 
-Each MCP tool calls the matching OpenCLI command and returns sanitized JSON.
+Each MCP tool calls the matching OpenCLI command and returns sanitized JSON. `figma_get_node_style`, `figma_get_tree`, and `figma_get_tree_by_name` are cached for one hour in `<workspace>/.figma-mcp/cache/`; pass `refresh: true` to bypass. Tree responses from `figma_get_tree` and `figma_get_tree_by_name` go through `formatTreePayload`, which compacts JSON above 30K chars and degrades to a skeleton above 70K chars.

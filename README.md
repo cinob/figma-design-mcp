@@ -10,6 +10,8 @@
 - **设计稿元数据解析**：快速获取 Figma 文件的标题、画框列表、页面数量及更新时间。
 - **页面与画框检索**：一览文件内的 Page (Canvas) 和顶级 Frame，或列出 Figma 项目下的所有文件。
 - **图层结构树提取**：导出完整或指定深度的图层树，支持挂载节点计算样式、标准 CSS 声明与文本内容。
+- **大响应体积控制**：图层树默认使用紧凑样式模式（不再重复输出 `css`/`unocss`、省略空值），纯矢量图标子树自动折叠为 `childCount`；超过约 30K 字符改用单行 JSON，超过 70K 字符自动降级为骨架摘要并附带 `truncated` 提示。
+- **批量节点样式**：一次请求获取多个节点的样式；`layers` 支持按节点类型与名称关键字过滤；`style`/`tree` 可按需内联 Dev Mode 标注。
 - **设计 Token 提取**：自动聚合并去重设计稿中的颜色色板、字号阶梯、字重列表、圆角规格以及常用间距。
 - **资源与切图下载**：通过 Figma API 直接导出指定节点的 SVG 矢量文件、PNG/JPG 位图（支持自定义缩放倍数）或提取图片填充原图。
 - **评论与节点需求点提取**：获取设计稿与 Dev Mode 下的图钉评论（包含对应节点 `nodeId`、内部相对坐标 `nodeOffset`、画布全局坐标、评论作者及回复线程，支持筛选未解决项）。
@@ -24,14 +26,16 @@ opencli figma design <url> -f json
 # 2. 页面/文件/画框列表
 opencli figma pages <url> -f json
 
-# 3. 扁平图层列表（ID、名称、类型、位置尺寸）
-opencli figma layers <url> --frame "1:2" --limit 50 -f json
+# 3. 扁平图层列表（支持类型与名称过滤）
+opencli figma layers <url> --frame "1:2" --types INSTANCE,TEXT --query "button" --limit 50 -f json
 
-# 4. 单个节点的样式与 UnoCSS 实用类
+# 4. 单个或批量节点的样式与实用类
 opencli figma style <url> --node "1:2" -f json
+opencli figma style <url> --nodes "1:2,1:3" --include-annotations -f json
 
-# 5. 完整图层树（包含每个节点的样式与 UnoCSS 类）
-opencli figma tree <url> --with-style -f json
+# 5. 图层树（紧凑样式为默认；可设深度、展开矢量、输出完整样式）
+opencli figma tree <url> --frame "1:2" --with-style --max-depth 6 -f json
+opencli figma tree <url> --frame "1:2" --with-style --style-mode full --expand-vectors -f json
 
 # 6. 提取设计 Token（颜色、字号、圆角、间距等）
 opencli figma tokens <url> -f json
@@ -156,15 +160,16 @@ claude mcp remove figma
 ### 暴露的 MCP 工具
 
 - `figma_get_design`: 获取设计稿元数据（标题、修改时间、页面数、画框数）。
+- `figma_detect_workspace`: 探测目标前端工程的框架与样式引擎。
 - `figma_list_pages`: 列出 Figma 文件中的页面/画框，或项目下的文件。
-- `figma_list_layers`: 列出指定画框或页面下的图层列表。
-- `figma_get_node_style`: 获取单个节点的精细样式（包含排版、色彩、圆角、阴影、自动布局和 UnoCSS 实用类）。
-- `figma_get_tree`: 获取完整或指定深度的图层树（可包含样式与 UnoCSS 类）。
+- `figma_list_layers`: 列出指定画框或页面下的图层，可用 `types`（如 `["INSTANCE","TEXT"]`）与 `query` 关键字过滤。
+- `figma_get_node_style`: 获取节点样式（包含排版、色彩、圆角、阴影、自动布局和实用类）；传 `nodes: string[]` 可批量获取，`includeAnnotations` 可内联 Dev Mode 标注。
+- `figma_get_tree`: 获取图层树。`withStyle` 打开样式；`styleMode` 为 `compact`（默认，仅 `classes` 与未被类名表达的非空属性）或 `full`；`maxDepth` 缺省时整文件为 3、指定画框/`node-id` 为 99；`collapseVectors` 默认折叠纯矢量图标子树；超限响应自动改为紧凑 JSON 或骨架摘要。
 - `figma_extract_tokens`: 提取设计系统 Token（色板、字号、圆角、间距）。
 - `figma_download_asset`: 下载指定节点的切图、SVG 矢量图、PNG 位图或原图填充。
 - `figma_sync_project`: 将 Figma 页面索引同步写入前端工作区的 `.figma-mcp/catalog.json`。
 - `figma_search_designs`: 在前端工作区搜索设计稿或画框。
-- `figma_get_tree_by_name`: 根据设计稿或画框名称直接检索并获取对应的图层树。
+- `figma_get_tree_by_name`: 根据设计稿或画框名称直接检索并获取对应的图层树（支持与 `figma_get_tree` 相同的 `styleMode`、`maxDepth`、`collapseVectors`、`includeAnnotations`）。
 - `figma_get_annotations`: 获取 Dev Mode 标注（设计师备注与锚定属性），按节点分组并附带图层路径。
 
 ### 本地节点缓存
@@ -182,7 +187,7 @@ claude mcp remove figma
 2. **检索目标设计稿**：
    通过 `figma_search_designs` 或 `figma_get_tree_by_name`，按页面名称（如“个人中心”、“登录卡片”）直接定位画框。
 3. **获取结构与样式**：
-   获取到的节点数据中已包含结构、文本内容、Auto-layout 弹性布局参数以及预先计算好的 `unocss` 类名。
+   获取到的节点数据中已包含结构、文本内容、Auto-layout 弹性布局参数以及预先计算好的 `classes` 实用类（UnoCSS/Tailwind）；样式不足时再对具体节点调用 `figma_get_node_style` 获取完整 `css` 声明。
 4. **高质量代码生成**：
    Claude Code 结合前端技术栈（如 Vue 3 + UnoCSS + VueUse），以高还原度生成组件代码，无需手动丈量像素尺寸或换算十六进制色值。
 5. **下载矢量图标与切图**：

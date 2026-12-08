@@ -8,6 +8,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import * as z from 'zod/v4';
 import { cachedOpenCli } from './cache.js';
+import { detectWorkspace, formatTreePayload } from './adapters/figma/shared.js';
 
 const require = createRequire(import.meta.url);
 const toolDir = dirname(fileURLToPath(import.meta.url));
@@ -18,7 +19,7 @@ const SENSITIVE_KEY_RE = /(^|[_-])(access[_-]?token|api[_-]?key|authorization|cl
 
 const server = new McpServer({
   name: 'figma-design-mcp',
-  version: '1.1.1',
+  version: '1.2.0',
 });
 
 function stripAnsi(text) {
@@ -205,14 +206,55 @@ function runCachedOpenCli(command, args, workspaceDir, refresh, options) {
 }
 
 function jsonResponse(result) {
+  const clean = redactData(result);
+  const pretty = JSON.stringify(clean, null, 2);
+  const text = pretty.length > 30_000 ? JSON.stringify(clean) : pretty;
   return {
     content: [
       {
         type: 'text',
-        text: JSON.stringify(redactData(result), null, 2),
+        text,
       },
     ],
   };
+}
+
+function treeJsonResponse(tree, wrapper = null) {
+  const text = formatTreePayload(redactData(tree), {
+    wrapper: wrapper ? redactData(wrapper) : null,
+  });
+  return {
+    content: [{ type: 'text', text }],
+  };
+}
+
+function buildTreeCliArgs({
+  url,
+  frame,
+  withStyle,
+  styleMode,
+  styleType,
+  workspace,
+  maxDepth,
+  defaultMaxDepth,
+  collapseVectors,
+  includeAnnotations,
+  token,
+}) {
+  const effectiveMaxDepth = maxDepth ?? defaultMaxDepth;
+  const args = [
+    url,
+    '--max-depth', String(effectiveMaxDepth),
+    '--style-type', styleType || 'auto',
+    '--workspace', workspace,
+  ];
+  optionalStringArg(args, '--frame', frame);
+  if (withStyle) args.push('--with-style');
+  if (styleMode === 'full') args.push('--style-mode', 'full');
+  if (collapseVectors === false) args.push('--expand-vectors');
+  if (includeAnnotations) args.push('--include-annotations');
+  optionalStringArg(args, '--token', token);
+  return args;
 }
 
 function optionalStringArg(args, name, value) {
@@ -420,16 +462,22 @@ server.registerTool('figma_get_design', {
 
 server.registerTool('figma_list_layers', {
   title: 'List Figma layers',
-  description: 'Return flattened layer data from a Figma design URL or frame.',
+  description: 'Return flattened layer data from a Figma design URL or frame, with optional type and name filtering.',
   inputSchema: {
     url: z.string().min(1).describe('Figma design URL or fileKey'),
-    frame: z.string().optional().describe('Optional frame/page ID filter (e.g. 1:2)'),
+    frame: z.string().optional().describe('Optional frame/page ID or name filter (e.g. 1:2)'),
+    types: z.array(z.string().min(1)).optional().describe('Optional node type filter (e.g. ["INSTANCE", "COMPONENT", "TEXT"])'),
+    query: z.string().optional().describe('Optional case-insensitive layer name keyword filter'),
     limit: z.number().int().min(1).max(5000).default(50).describe('Maximum layers to return'),
     token: z.string().optional().describe('Optional Figma Personal Access Token'),
   },
-}, async ({ url, frame, limit, token }) => {
+}, async ({ url, frame, types, query, limit, token }) => {
   const args = [url, '--limit', String(limit ?? 50)];
   optionalStringArg(args, '--frame', frame);
+  if (Array.isArray(types) && types.length > 0) {
+    args.push('--types', types.map((t) => t.trim()).filter(Boolean).join(','));
+  }
+  optionalStringArg(args, '--query', query);
   optionalStringArg(args, '--token', token);
   const result = await runOpenCli('layers', args);
   return jsonResponse(result);
@@ -458,26 +506,41 @@ server.registerTool('figma_detect_workspace', {
   },
 }, async ({ workspaceDir }) => {
   const workspace = resolveWorkspaceDir(workspaceDir);
-  const { detectWorkspace } = await import('./adapters/figma/shared.js');
   const detected = detectWorkspace(workspace);
   return jsonResponse(detected);
 });
 
 server.registerTool('figma_get_node_style', {
   title: 'Get Figma node style, CSS declarations, and utility classes',
-  description: 'Return normalized style data, standard CSS property declarations, and framework-adaptive utility classes (UnoCSS/Tailwind) for a node in a Figma file.',
+  description: 'Return normalized style data, standard CSS property declarations, and framework-adaptive utility classes (UnoCSS/Tailwind) for one or more nodes in a Figma file.',
   inputSchema: {
     url: z.string().min(1).describe('Figma design URL or fileKey'),
-    node: z.string().min(1).describe('Figma node ID, e.g. 1:2 or 1-2'),
+    node: z.string().min(1).optional().describe('Single Figma node ID, e.g. 1:2 or 1-2'),
+    nodes: z.array(z.string().min(1)).optional().describe('Multiple Figma node IDs to fetch in one batch, e.g. ["1:2", "1:3"]'),
     styleType: z.enum(['auto', 'unocss', 'tailwind', 'css']).default('auto').describe('Styling engine: auto (detect from project workspace), unocss, tailwind, or standard css declarations'),
     workspaceDir: z.string().optional().describe('Absolute frontend project root for style detection and cache; defaults to the MCP server working directory'),
+    includeAnnotations: z.boolean().default(false).describe('Include Dev Mode annotations on each node and its subtree'),
     refresh: z.boolean().default(false).describe('Fetch fresh data instead of using the local one-hour cache'),
     token: z.string().optional().describe('Optional Figma Personal Access Token'),
   },
-}, async ({ url, node, styleType, workspaceDir, refresh, token }) => {
+}, async ({ url, node, nodes, styleType, workspaceDir, includeAnnotations, refresh, token }) => {
+  const uniqueNodes = [...new Set(
+    [node, ...(nodes ?? [])].map((n) => String(n ?? '').trim()).filter(Boolean),
+  )];
+  if (uniqueNodes.length === 0) {
+    throw new Error('Either "node" or "nodes" must be provided.');
+  }
+
   const workspace = resolveWorkspaceDir(workspaceDir || process.cwd());
-  const args = [url, '--node', node, '--style-type', styleType || 'auto'];
+  const args = [url];
+  if (uniqueNodes.length === 1 && !(Array.isArray(nodes) && nodes.length > 0)) {
+    args.push('--node', uniqueNodes[0]);
+  } else {
+    args.push('--nodes', uniqueNodes.join(','));
+  }
+  args.push('--style-type', styleType || 'auto');
   optionalStringArg(args, '--workspace', workspace);
+  if (includeAnnotations) args.push('--include-annotations');
   optionalStringArg(args, '--token', token);
   const result = await runCachedOpenCli('style', args, workspace, refresh);
   return jsonResponse(result);
@@ -485,26 +548,38 @@ server.registerTool('figma_get_node_style', {
 
 server.registerTool('figma_get_tree', {
   title: 'Get Figma layer tree with adaptive styles',
-  description: 'Return the full Figma layer tree, optionally including normalized style data, CSS declarations, and framework-adaptive classes for every node.',
+  description: 'Return the Figma layer tree (with automatic size guard/skeleton fallback on oversized responses), optionally including compact or full style data for nodes.',
   inputSchema: {
     url: z.string().min(1).describe('Figma design URL or fileKey'),
-    frame: z.string().optional().describe('Optional frame/page ID filter (e.g. 1:2)'),
-    withStyle: z.boolean().default(false).describe('Include normalized style data, CSS declarations, and adaptive classes for every node'),
+    frame: z.string().optional().describe('Optional frame/page ID or name filter (e.g. 1:2)'),
+    withStyle: z.boolean().default(false).describe('Include normalized style data, CSS declarations, and adaptive classes for nodes'),
+    styleMode: z.enum(['compact', 'full']).optional().describe('Style detail when withStyle is true: compact (default, omits nulls/duplicates) or full'),
     styleType: z.enum(['auto', 'unocss', 'tailwind', 'css']).default('auto').describe('Styling engine: auto, unocss, tailwind, or standard css declarations'),
     workspaceDir: z.string().optional().describe('Absolute frontend project root for style detection and cache; defaults to the MCP server working directory'),
-    maxDepth: z.number().int().min(0).default(99).describe('Maximum child depth to include'),
+    maxDepth: z.number().int().min(0).optional().describe('Maximum child depth (defaults to 99 when frame or URL node-id is specified, or 3 for whole-file requests)'),
+    collapseVectors: z.boolean().default(true).describe('Collapse pure vector/icon subtrees into childCount + vectorCollapsed marker'),
+    includeAnnotations: z.boolean().default(false).describe('Inline Dev Mode annotations present on fetched nodes'),
     refresh: z.boolean().default(false).describe('Fetch fresh data instead of using the local one-hour cache'),
     token: z.string().optional().describe('Optional Figma Personal Access Token'),
   },
-}, async ({ url, frame, withStyle, styleType, workspaceDir, maxDepth, refresh, token }) => {
+}, async ({ url, frame, withStyle, styleMode, styleType, workspaceDir, maxDepth, collapseVectors, includeAnnotations, refresh, token }) => {
   const workspace = resolveWorkspaceDir(workspaceDir || process.cwd());
-  const args = [url, '--max-depth', String(maxDepth ?? 99), '--style-type', styleType || 'auto'];
-  optionalStringArg(args, '--workspace', workspace);
-  optionalStringArg(args, '--frame', frame);
-  if (withStyle) args.push('--with-style');
-  optionalStringArg(args, '--token', token);
+  const hasTargetNode = Boolean((frame && String(frame).trim()) || /[?&]node[-_]id=/.test(url));
+  const args = buildTreeCliArgs({
+    url,
+    frame,
+    withStyle,
+    styleMode,
+    styleType,
+    workspace,
+    maxDepth,
+    defaultMaxDepth: hasTargetNode ? 99 : 3,
+    collapseVectors,
+    includeAnnotations,
+    token,
+  });
   const result = await runCachedOpenCli('tree', args, workspace, refresh, { timeoutMs: 180_000 });
-  return jsonResponse(result);
+  return treeJsonResponse(result);
 });
 
 server.registerTool('figma_extract_tokens', {
@@ -676,13 +751,16 @@ server.registerTool('figma_get_tree_by_name', {
   inputSchema: {
     name: z.string().min(1).describe('Design/frame name, alias, tag, URL, ID, or frontend file path to search for'),
     workspaceDir: z.string().min(1).describe('Absolute path to the real frontend project root containing .figma-mcp/catalog.json'),
-    withStyle: z.boolean().default(true).describe('Include normalized style data, CSS declarations, and adaptive classes for every node'),
+    withStyle: z.boolean().default(true).describe('Include normalized style data, CSS declarations, and adaptive classes for nodes'),
+    styleMode: z.enum(['compact', 'full']).optional().describe('Style detail when withStyle is true: compact (default, omits nulls/duplicates) or full'),
     styleType: z.enum(['auto', 'unocss', 'tailwind', 'css']).default('auto').describe('Styling engine: auto (detect from workspace), unocss, tailwind, or standard css declarations'),
-    maxDepth: z.number().int().min(0).default(99).describe('Maximum child depth to include'),
+    maxDepth: z.number().int().min(0).optional().describe('Maximum child depth (defaults to 99 for frames, or 3 for whole file/page entries)'),
+    collapseVectors: z.boolean().default(true).describe('Collapse pure vector/icon subtrees into childCount + vectorCollapsed marker'),
+    includeAnnotations: z.boolean().default(false).describe('Inline Dev Mode annotations present on fetched nodes'),
     refresh: z.boolean().default(false).describe('Fetch fresh data instead of using the local one-hour cache'),
     token: z.string().optional().describe('Optional Figma Personal Access Token'),
   },
-}, async ({ name, workspaceDir, withStyle, styleType, maxDepth, refresh, token }) => {
+}, async ({ name, workspaceDir, withStyle, styleMode, styleType, maxDepth, collapseVectors, includeAnnotations, refresh, token }) => {
   const workspace = resolveWorkspaceDir(workspaceDir);
   const catalog = await readWorkspaceCatalog(workspace);
   const aliases = await readWorkspaceAliases(workspace);
@@ -699,22 +777,25 @@ server.registerTool('figma_get_tree_by_name', {
   }
 
   const design = matches[0];
-  const args = [
-    design.url,
-    '--max-depth', String(maxDepth ?? 99),
-    '--style-type', styleType || 'auto',
-    '--workspace', workspace,
-  ];
-  if (design.type !== 'file') optionalStringArg(args, '--frame', design.id);
-  if (withStyle ?? true) args.push('--with-style');
-  optionalStringArg(args, '--token', token);
+  const args = buildTreeCliArgs({
+    url: design.url,
+    frame: design.type !== 'file' ? design.id : undefined,
+    withStyle: withStyle ?? true,
+    styleMode,
+    styleType,
+    workspace,
+    maxDepth,
+    defaultMaxDepth: design.type === 'file' || design.type === 'page' ? 3 : 99,
+    collapseVectors,
+    includeAnnotations,
+    token,
+  });
   const tree = await runCachedOpenCli('tree', args, workspace, refresh, { timeoutMs: 180_000 });
 
-  return jsonResponse({
+  return treeJsonResponse(tree, {
     status: 'ok',
     workspaceDir: workspace,
     design: designSummary(design),
-    tree,
   });
 });
 

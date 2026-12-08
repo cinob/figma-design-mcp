@@ -246,20 +246,62 @@ export async function fetchFigmaComments(fileKey, token) {
 }
 
 /**
- * Recursively find a node by ID in the Figma tree.
+ * Normalize a Figma node ID (e.g. "1-2" -> "1:2").
  */
-export function findFigmaNode(node, targetId) {
-  if (!node || !targetId) return null;
-  const normTarget = String(targetId).trim().replace(/-/g, ':');
-  const normNodeId = String(node.id || '').trim().replace(/-/g, ':');
+export function normalizeNodeId(id) {
+  return String(id ?? '').trim().replace(/-/g, ':');
+}
 
-  if (normNodeId === normTarget) return node;
+/**
+ * Fetch a node subtree when given a node ID filter, falling back to the full file.
+ */
+export async function fetchFigmaDocument(fileKey, nodeFilter, token, { nodeDepth, fileDepth } = {}) {
+  const normId = nodeFilter ? normalizeNodeId(nodeFilter) : '';
+  if (normId.includes(':')) {
+    try {
+      const nodeData = await fetchFigmaNodes(fileKey, normId, token, { depth: nodeDepth });
+      const targetNode = nodeData?.nodes?.[normId]?.document;
+      if (targetNode) {
+        return { document: { children: [targetNode] } };
+      }
+    } catch {
+      // Fall back to whole file fetch
+    }
+  }
+  return fetchFigmaFile(fileKey, token, { depth: fileDepth });
+}
+
+/**
+ * Recursively find a node by ID (or optionally exact name) in the Figma tree.
+ */
+export function findFigmaNode(node, targetId, { matchName = false } = {}) {
+  if (!node || !targetId) return null;
+  const raw = String(targetId).trim();
+  const normTarget = normalizeNodeId(raw);
+
+  if (normalizeNodeId(node.id) === normTarget || (matchName && String(node.name || '') === raw)) {
+    return node;
+  }
 
   for (const child of node.children || []) {
-    const found = findFigmaNode(child, normTarget);
+    const found = findFigmaNode(child, raw, { matchName });
     if (found) return found;
   }
   return null;
+}
+
+function resolveTargetRoots(rootNode, frameFilter) {
+  const document = rootNode?.document || rootNode;
+  if (!document) return [];
+  const pages = (document.children || []).filter((c) => c.type === 'CANVAS');
+  const defaultRoots = pages.length > 0 ? pages : (document.children?.length ? document.children : [document]);
+  if (!frameFilter) return defaultRoots;
+
+  for (const root of defaultRoots) {
+    const match = findFigmaNode(root, frameFilter, { matchName: true });
+    if (match) return [match];
+  }
+  return [];
 }
 
 /**
@@ -749,22 +791,24 @@ export function extractDesignMeta(fileData) {
 /**
  * Extract flattened layers from Figma document.
  */
-export function extractLayers(fileData, frameFilter = null, limit = 50) {
-  const document = fileData?.document || {};
-  const pages = (document.children || []).filter((c) => c.type === 'CANVAS');
-  const allNodes = [];
+export function extractLayers(fileData, frameFilter = null, limit = 50, options = {}) {
+  const targetRoots = resolveTargetRoots(fileData, frameFilter);
+  let allNodes = [];
+  for (const root of targetRoots) {
+    allNodes.push(...collectFigmaNodes(root, 0));
+  }
 
-  for (const page of pages) {
-    if (frameFilter && page.id !== frameFilter) {
-      // Check if frameFilter matches any frame inside this page
-      const matchingChild = (page.children || []).find((c) => c.id === frameFilter || c.name === frameFilter);
-      if (matchingChild) {
-        allNodes.push(...collectFigmaNodes(matchingChild, 0));
-        continue;
-      }
-    } else {
-      allNodes.push(...collectFigmaNodes(page, 0));
-    }
+  const types = Array.isArray(options.types)
+    ? options.types.map((t) => String(t).trim().toUpperCase()).filter(Boolean)
+    : [];
+  if (types.length > 0) {
+    const typeSet = new Set(types);
+    allNodes = allNodes.filter((n) => typeSet.has(String(n.type || '').toUpperCase()));
+  }
+
+  const query = options.query ? String(options.query).trim().toLowerCase() : '';
+  if (query) {
+    allNodes = allNodes.filter((n) => String(n.name || '').toLowerCase().includes(query));
   }
 
   return allNodes.slice(0, limit).map((n) => ({
@@ -789,7 +833,7 @@ export function extractNodeStyle(fileData, nodeId, options = {}) {
   const bbox = target.absoluteBoundingBox || target.absoluteRenderBounds;
   const style = extractRawNodeStyle(target, options);
 
-  return [{
+  const row = {
     id: String(target.id || ''),
     name: String(target.name || ''),
     type: String(target.type || ''),
@@ -809,7 +853,89 @@ export function extractNodeStyle(fileData, nodeId, options = {}) {
     css: style.css,
     classes: style.classes,
     unocss: style.classes,
-  }];
+  };
+
+  if (options.includeAnnotations) {
+    row.annotations = extractAnnotations(target);
+  }
+
+  return [row];
+}
+
+const VECTOR_LEAF_TYPES = new Set(['VECTOR', 'BOOLEAN_OPERATION', 'STAR', 'LINE', 'POLYGON', 'ELLIPSE']);
+const SHAPE_OR_GROUP_TYPES = new Set([...VECTOR_LEAF_TYPES, 'RECTANGLE', 'GROUP', 'FRAME', 'INSTANCE', 'COMPONENT']);
+
+function inspectVectorSubtree(node, includeAnnotations) {
+  if (!node || !SHAPE_OR_GROUP_TYPES.has(node.type)) return { pure: false, hasVector: false };
+  if (node.layoutMode && node.layoutMode !== 'NONE') return { pure: false, hasVector: false };
+  if (Array.isArray(node.fills) && node.fills.some((f) => f?.visible !== false && f.type === 'IMAGE')) {
+    return { pure: false, hasVector: false };
+  }
+  if (includeAnnotations && Array.isArray(node.annotations) && node.annotations.length > 0) {
+    return { pure: false, hasVector: false };
+  }
+
+  let hasVector = VECTOR_LEAF_TYPES.has(node.type);
+  for (const child of node.children || []) {
+    const res = inspectVectorSubtree(child, includeAnnotations);
+    if (!res.pure) return { pure: false, hasVector: false };
+    if (res.hasVector) hasVector = true;
+  }
+  return { pure: true, hasVector };
+}
+
+function shouldCollapseVectorChildren(raw, includeAnnotations) {
+  if (!Array.isArray(raw.children) || raw.children.length === 0) return false;
+  if (VECTOR_LEAF_TYPES.has(raw.type)) return true;
+  const check = inspectVectorSubtree(raw, includeAnnotations);
+  return check.pure && check.hasVector;
+}
+
+function compactObject(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== null && v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+function attachTreeStyle(node, raw, styleOptions, resolvedStyleType, styleMode) {
+  const rawStyle = extractRawNodeStyle(raw, styleOptions);
+
+  if (styleMode === 'full') {
+    const { css, classes, unocss, ...rest } = rawStyle;
+    const cleanStyle = compactObject(rest);
+    if (Object.keys(cleanStyle).length > 0) node.style = cleanStyle;
+    if (css && Object.keys(css).length > 0) node.css = css;
+    if (Array.isArray(classes) && classes.length > 0) node.classes = classes;
+    return;
+  }
+
+  // Compact mode: emit classes (or css when engine is css) and only unrepresented extra properties.
+  if (resolvedStyleType === 'css') {
+    if (rawStyle.css && Object.keys(rawStyle.css).length > 0) {
+      node.css = rawStyle.css;
+    }
+    return;
+  }
+
+  if (Array.isArray(rawStyle.classes) && rawStyle.classes.length > 0) {
+    node.classes = rawStyle.classes;
+  }
+
+  const extra = {};
+  if (rawStyle.background && !rawStyle.background.startsWith('#')) extra.background = rawStyle.background;
+  if (rawStyle.color && !rawStyle.color.startsWith('#')) extra.color = rawStyle.color;
+  if (rawStyle.fontFamily) extra.fontFamily = rawStyle.fontFamily;
+  if (rawStyle.lineHeight) extra.lineHeight = rawStyle.lineHeight;
+  if (rawStyle.letterSpacing) extra.letterSpacing = rawStyle.letterSpacing;
+  if (rawStyle.textAlign && !['left', 'center', 'right'].includes(rawStyle.textAlign)) {
+    extra.textAlign = rawStyle.textAlign;
+  }
+  if (Array.isArray(rawStyle.borderRadius)) extra.borderRadius = rawStyle.borderRadius;
+  if (rawStyle.border) extra.border = rawStyle.border;
+  if (rawStyle.boxShadow) extra.boxShadow = rawStyle.boxShadow;
+  if (Object.keys(extra).length > 0) node.style = extra;
 }
 
 /**
@@ -817,7 +943,17 @@ export function extractNodeStyle(fileData, nodeId, options = {}) {
  */
 export function extractTree(rootNode, frameFilter = null, options = {}) {
   const withStyle = Boolean(options.withStyle);
+  const styleMode = options.styleMode === 'full' ? 'full' : 'compact';
+  const collapseVectors = options.collapseVectors !== false;
+  const includeAnnotations = Boolean(options.includeAnnotations);
   const maxDepth = Number.isInteger(options.maxDepth) ? options.maxDepth : 99;
+
+  // Resolve workspace style engine once for the entire tree instead of per-node.
+  let resolvedStyleType = options.styleType || 'auto';
+  if (withStyle && resolvedStyleType === 'auto') {
+    resolvedStyleType = detectWorkspace(options.workspaceDir).styleType;
+  }
+  const styleOptions = { ...options, styleType: resolvedStyleType };
 
   function toNode(raw, depth = 0) {
     const bbox = raw.absoluteBoundingBox || raw.absoluteRenderBounds;
@@ -831,48 +967,101 @@ export function extractTree(rootNode, frameFilter = null, options = {}) {
       height: bbox ? Math.round(bbox.height) : 0,
     };
 
+    if (raw.type === 'INSTANCE' && raw.componentId) {
+      node.componentId = String(raw.componentId);
+    }
+
     if (raw.type === 'TEXT' && raw.characters) {
       node.text = raw.characters;
     }
 
-    if (withStyle) {
-      const style = extractRawNodeStyle(raw, options);
-      node.style = style;
-      node.css = style.css;
-      node.classes = style.classes;
-      node.unocss = style.classes;
+    if (includeAnnotations && Array.isArray(raw.annotations) && raw.annotations.length > 0) {
+      node.annotations = raw.annotations;
     }
 
-    if (Array.isArray(raw.children) && raw.children.length > 0 && depth < maxDepth) {
-      node.children = raw.children.map((child) => toNode(child, depth + 1));
+    if (withStyle) {
+      attachTreeStyle(node, raw, styleOptions, resolvedStyleType, styleMode);
+    }
+
+    if (Array.isArray(raw.children) && raw.children.length > 0) {
+      if (collapseVectors && shouldCollapseVectorChildren(raw, includeAnnotations)) {
+        node.childCount = raw.children.length;
+        node.vectorCollapsed = true;
+      } else if (depth < maxDepth) {
+        node.children = raw.children.map((child) => toNode(child, depth + 1));
+      } else {
+        node.childCount = raw.children.length;
+      }
     }
     return node;
   }
 
-  const document = rootNode?.document || rootNode;
-  const pages = (document.children || []).filter((c) => c.type === 'CANVAS');
+  const targetRoots = resolveTargetRoots(rootNode, frameFilter);
+  return targetRoots.map((root) => toNode(root, 0));
+}
 
-  let targetRoots = pages.length > 0 ? pages : (document.children?.length ? document.children : [document]);
-  if (frameFilter && pages.length > 0) {
-    const normFilter = frameFilter.replace(/-/g, ':');
-    // Try matching page id, frame id, or name
-    let found = null;
-    for (const page of pages) {
-      if (page.id === normFilter || page.name === frameFilter) {
-        targetRoots = [page];
-        found = true;
-        break;
+/**
+ * Strip styles from a layer tree to produce a compact structural skeleton.
+ */
+export function degradeTreeToSkeleton(nodes, maxSkeletonDepth = Infinity, depth = 0) {
+  if (!Array.isArray(nodes)) return [];
+  return nodes.map((n) => {
+    const out = {
+      id: n.id,
+      name: n.name,
+      type: n.type,
+      x: n.x,
+      y: n.y,
+      width: n.width,
+      height: n.height,
+    };
+    if (n.componentId) out.componentId = n.componentId;
+    if (n.text) out.text = n.text;
+    if (Array.isArray(n.children) && n.children.length > 0) {
+      if (depth < maxSkeletonDepth) {
+        out.children = degradeTreeToSkeleton(n.children, maxSkeletonDepth, depth + 1);
+      } else {
+        out.childCount = n.children.length;
       }
-      const childMatch = findFigmaNode(page, normFilter);
-      if (childMatch) {
-        targetRoots = [childMatch];
-        found = true;
-        break;
-      }
+    } else if (n.childCount !== undefined) {
+      out.childCount = n.childCount;
+    }
+    return out;
+  });
+}
+
+/**
+ * Serialize a tree (or wrapped tree response), switching to compact JSON or skeleton summary when exceeding thresholds.
+ */
+export function formatTreePayload(tree, { wrapper = null, prettyLimit = 30_000, maxChars = 70_000 } = {}) {
+  const wrap = (payloadTree, meta = null) =>
+    !wrapper && !meta ? payloadTree : { ...wrapper, ...meta, tree: payloadTree };
+
+  const fullPayload = wrap(tree);
+  const pretty = JSON.stringify(fullPayload, null, 2);
+  if (pretty.length <= prettyLimit) return pretty;
+
+  const compact = JSON.stringify(fullPayload);
+  if (compact.length <= maxChars) return compact;
+
+  const reason = `Output (${compact.length} chars) exceeded ${maxChars} chars; degraded to skeleton summary.`;
+  const hint = 'Call figma_get_tree on specific child frame IDs or pass a smaller maxDepth for full styles.';
+  const depths = [Infinity, 6, 4, 3, 2, 1, 0];
+
+  for (const skeletonDepth of depths) {
+    const degradedTree = degradeTreeToSkeleton(tree, skeletonDepth);
+    const meta = {
+      truncated: true,
+      reason,
+      hint,
+      ...(Number.isFinite(skeletonDepth) ? { skeletonDepth } : {}),
+    };
+    const serialized = JSON.stringify(wrap(degradedTree, meta));
+    if (serialized.length <= maxChars || skeletonDepth === 0) {
+      return serialized;
     }
   }
-
-  return targetRoots.map((root) => toNode(root, 0));
+  return compact;
 }
 
 /**
