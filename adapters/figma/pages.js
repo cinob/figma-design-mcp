@@ -16,7 +16,7 @@ cli({
     { name: 'limit', type: 'int', default: 500, help: 'Max items to return' },
     { name: 'token', type: 'string', help: 'Figma Personal Access Token' },
   ],
-  columns: ['id', 'name', 'type', 'parentId', 'fileKey', 'url'],
+  columns: ['id', 'name', 'type', 'parentId', 'fileKey', 'url', 'width', 'height'],
   func: async (args) => {
     const url = args.url;
     if (!url) throw new ArgumentError('url is required');
@@ -37,6 +37,8 @@ cli({
           type: 'file',
           parentId: ids.projectId,
           fileKey: String(f.key || ''),
+          width: 0,
+          height: 0,
           url: `https://www.figma.com/design/${f.key}/${encodeURIComponent(f.name || '')}`,
         });
       }
@@ -55,6 +57,8 @@ cli({
           type: 'page',
           parentId: ids.fileKey,
           fileKey: ids.fileKey,
+          width: 0,
+          height: 0,
           url: pageUrl,
         });
 
@@ -69,6 +73,8 @@ cli({
               type: child.type.toLowerCase(),
               parentId: String(canvas.id || ''),
               fileKey: ids.fileKey,
+              width: Math.round(child.absoluteBoundingBox?.width || 0),
+              height: Math.round(child.absoluteBoundingBox?.height || 0),
               url: frameUrl,
             });
           }

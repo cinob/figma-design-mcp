@@ -176,9 +176,9 @@ claude mcp remove figma
 - `figma_download_asset`: Download SVG vectors, PNG/JPG/PDF renders, or raw image fills for a node.
 - `figma_get_comments`: Fetch comments with target node IDs, pin offsets, resolved status, and reply threads.
 - `figma_get_annotations`: Fetch Dev Mode annotations (designer notes and pinned properties) grouped by node with layer paths.
-- `figma_sync_project`: Sync Figma page/frame indexes into `<workspace>/.figma-mcp/catalog.json`.
-- `figma_search_designs`: Search synced designs or frames in a workspace.
-- `figma_get_tree_by_name`: Find a design or frame by name and return its layer tree (supports the same `styleMode`, `maxDepth`, `collapseVectors`, and `includeAnnotations` options as `figma_get_tree`).
+- `figma_sync_project`: Sync Figma page/frame indexes into `<workspace>/.figma-mcp/catalog.json`, classifying each frame from its name and size (purpose 实现页/说明/纯样式/组件/状态变体/流程图/素材/废弃 × platform PC/移动/通用 × theme 亮/暗 × state × group, with confidence), and write a grouped `<workspace>/.figma-mcp/index.md`. Classification is inferred: confirm `confidence: low` entries by hand; set an entry's `classificationSource` to `manual` in catalog.json to keep corrections across re-sync.
+- `figma_search_designs`: Search synced designs or frames in a workspace, filterable by `purpose`/`platform`/`theme`/`group`; spec/style-guide/archived frames are excluded from fuzzy matches unless exact-named or `includeExcluded: true`.
+- `figma_get_tree_by_name`: Find a design or frame by name and return its layer tree (supports the same `styleMode`, `maxDepth`, `collapseVectors`, and `includeAnnotations` options as `figma_get_tree`); pick among variants with `platform`/`theme`/`group`, and spec/style-guide/archived matches return a `non_implementation` warning instead of a tree (`allowNonImplementation: true` overrides).
 
 ### Local Node Cache
 
@@ -191,7 +191,7 @@ Because cached files may contain design copy and styles, add `.figma-mcp/` to yo
 ## Recommended Frontend Implementation Workflow
 
 1. **Sync the Design Catalog**:
-   Run `figma_sync_project` with your Figma URL and the frontend project's absolute `workspaceDir` to generate `.figma-mcp/catalog.json` and `.figma-mcp/aliases.json`.
+   Run `figma_sync_project` with your Figma URL and the frontend project's absolute `workspaceDir` to generate `.figma-mcp/catalog.json`, `.figma-mcp/index.md`, and `.figma-mcp/aliases.json`. Read `index.md` first to tell implementation pages from spec/style-guide frames and PC/mobile/light/dark variants, confirm scope, then fetch per node.
 2. **Locate the Target Frame**:
    Use `figma_search_designs` or `figma_get_tree_by_name` to jump straight to a screen or component by name.
 3. **Inspect Structure & Styles**:

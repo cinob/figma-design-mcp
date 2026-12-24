@@ -176,9 +176,9 @@ claude mcp remove figma
 - `figma_download_asset`: 下载指定节点的切图、SVG 矢量图、PNG/JPG/PDF 或原图填充。
 - `figma_get_comments`: 获取设计稿评论（包含目标节点 ID、图钉坐标、解决状态与回复线程）。
 - `figma_get_annotations`: 获取 Dev Mode 标注（设计师备注与锚定属性），按节点分组并附带图层路径。
-- `figma_sync_project`: 将 Figma 页面索引同步写入前端工作区的 `.figma-mcp/catalog.json`。
-- `figma_search_designs`: 在前端工作区搜索设计稿或画框。
-- `figma_get_tree_by_name`: 根据设计稿或画框名称直接检索并获取对应的图层树（支持与 `figma_get_tree` 相同的 `styleMode`、`maxDepth`、`collapseVectors`、`includeAnnotations`）。
+- `figma_sync_project`: 将 Figma 页面索引同步写入前端工作区的 `.figma-mcp/catalog.json`，并按画板命名与尺寸自动分类（用途 实现页/说明/纯样式/组件/状态变体/流程图/素材/废弃 × 平台 PC/移动/通用 × 主题 亮/暗 × 状态 × 归属组，带置信度），同时生成按组汇总的 `.figma-mcp/index.md`。分类是推断：`confidence: low` 的先人工确认；在 catalog.json 里把某条 `classificationSource` 改为 `manual` 并修正字段，重新 sync 不会被覆盖。
+- `figma_search_designs`: 在前端工作区搜索设计稿或画框，可按 `purpose`/`platform`/`theme`/`group` 过滤；说明/纯样式/废弃画板默认不出现在模糊搜索结果里（精确同名仍返回，或传 `includeExcluded: true`）。
+- `figma_get_tree_by_name`: 根据设计稿或画框名称直接检索并获取对应的图层树（支持与 `figma_get_tree` 相同的 `styleMode`、`maxDepth`、`collapseVectors`、`includeAnnotations`）；同名多变体时用 `platform`/`theme`/`group` 选变体，命中说明/纯样式/废弃画板时返回 `non_implementation` 警告而不是图层树（`allowNonImplementation: true` 可强行获取）。
 
 ### 本地节点缓存
 
@@ -191,7 +191,7 @@ claude mcp remove figma
 ## Claude Code 推荐前端还原工作流
 
 1. **项目目录索引同步**：
-   在前端工程根目录下，调用 `figma_sync_project`，传入 Figma 设计稿链接与工作区绝对路径 `workspaceDir`。将自动生成 `.figma-mcp/catalog.json` 与 `.figma-mcp/aliases.json`。
+   在前端工程根目录下，调用 `figma_sync_project`，传入 Figma 设计稿链接与工作区绝对路径 `workspaceDir`。将自动生成 `.figma-mcp/catalog.json`、`.figma-mcp/index.md` 与 `.figma-mcp/aliases.json`。先读 `index.md` 分清哪些是实现页、说明、纯样式、PC/移动、亮/暗变体，确认要做的范围，再按节点取数。
 2. **检索目标设计稿**：
    通过 `figma_search_designs` 或 `figma_get_tree_by_name`，按页面名称（如“个人中心”、“登录卡片”）直接定位画框。
 3. **获取结构与样式**：

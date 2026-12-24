@@ -8,6 +8,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import * as z from 'zod/v4';
 import { cachedOpenCli } from './cache.js';
+import { applyClassificationOverride, classifyDesign, NON_IMPLEMENTATION_PURPOSES, renderIndexMarkdown } from './classify.js';
 import { detectWorkspace, formatTreePayload } from './adapters/figma/shared.js';
 
 const require = createRequire(import.meta.url);
@@ -19,7 +20,7 @@ const SENSITIVE_KEY_RE = /(^|[_-])(access[_-]?token|api[_-]?key|authorization|cl
 
 const server = new McpServer({
   name: 'figma-design-mcp',
-  version: '1.2.0',
+  version: '1.3.0',
 });
 
 function stripAnsi(text) {
@@ -325,6 +326,15 @@ function aliasesPathFor(workspaceDir) {
   return join(figmaDirFor(workspaceDir), 'aliases.json');
 }
 
+function indexPathFor(workspaceDir) {
+  return join(figmaDirFor(workspaceDir), 'index.md');
+}
+
+async function writeTextFile(filePath, text) {
+  await mkdir(dirname(filePath), { recursive: true });
+  await writeFile(filePath, redactText(text));
+}
+
 function catalogFallback() {
   return {
     version: 1,
@@ -346,13 +356,31 @@ function indexPreviousDesigns(designs = []) {
 
 function normalizeCatalogDesign(page, previous, now) {
   const cleanUrl = sanitizeUrl(page.url ?? '');
+  const name = cleanString(page.name ?? 'Untitled');
+  const type = cleanString(page.type ?? 'frame');
+  const width = Math.round(Number(page.width) || 0);
+  const height = Math.round(Number(page.height) || 0);
+  const classification = applyClassificationOverride(
+    classifyDesign({ name, type, width, height }),
+    previous,
+  );
   return {
     id: cleanString(page.id ?? page.fileKey ?? cleanUrl),
-    name: cleanString(page.name ?? 'Untitled'),
-    type: cleanString(page.type ?? 'frame'),
+    name,
+    type,
     url: cleanUrl,
     fileKey: cleanString(page.fileKey ?? ''),
     parentId: cleanString(page.parentId ?? ''),
+    width,
+    height,
+    purpose: classification.purpose,
+    platform: classification.platform,
+    theme: classification.theme,
+    state: classification.state,
+    group: classification.group,
+    confidence: classification.confidence,
+    classificationReason: classification.reason,
+    classificationSource: classification.classificationSource,
     aliases: cleanStringList(previous?.aliases),
     tags: cleanStringList(previous?.tags),
     lastSyncedAt: now,
@@ -382,6 +410,15 @@ function designSummary(design) {
     url: design.url,
     fileKey: design.fileKey,
     parentId: design.parentId,
+    width: design.width ?? 0,
+    height: design.height ?? 0,
+    purpose: design.purpose ?? '',
+    platform: design.platform ?? '',
+    theme: design.theme ?? '',
+    state: design.state ?? '',
+    group: design.group ?? '',
+    confidence: design.confidence ?? '',
+    classificationSource: design.classificationSource ?? 'auto',
     aliases: design.aliases ?? [],
     tags: design.tags ?? [],
     lastSyncedAt: design.lastSyncedAt,
@@ -398,7 +435,12 @@ function calculateMatchScore(exact, aliasMatch) {
   return { score: 50, matchReason: 'contains' };
 }
 
-function searchCatalog(catalog, aliases, query) {
+function searchCatalog(catalog, aliases, query, filters = {}) {
+  const purposeFilter = cleanString(filters.purpose ?? '');
+  const platformFilter = cleanString(filters.platform ?? '');
+  const themeFilter = cleanString(filters.theme ?? '');
+  const groupFilter = normalizeForSearch(filters.group ?? '');
+  const includeExcluded = filters.includeExcluded === true || Boolean(purposeFilter);
   const q = normalizeForSearch(query);
   const aliasEntries = normalizeAliasEntries(aliases);
   const aliasTargets = new Set(
@@ -409,11 +451,16 @@ function searchCatalog(catalog, aliases, query) {
 
   return (catalog.designs ?? [])
     .map((design) => {
+      if (purposeFilter && design.purpose !== purposeFilter) return null;
+      if (platformFilter && design.platform !== platformFilter) return null;
+      if (themeFilter && design.theme !== themeFilter) return null;
+      if (groupFilter && normalizeForSearch(design.group ?? '') !== groupFilter) return null;
       const fields = [
         design.id,
         design.name,
         design.url,
         design.fileKey,
+        design.group,
         ...(design.aliases ?? []),
         ...(design.tags ?? []),
       ].filter(Boolean);
@@ -425,6 +472,10 @@ function searchCatalog(catalog, aliases, query) {
         || aliasTargets.has(normalizeForSearch(design.id));
 
       if (!exact && !includes && !aliasMatch) return null;
+      // Spec/style-guide/archived frames are not implementation targets:
+      // hide them from fuzzy search unless explicitly included. An exact
+      // name match still returns them so they stay reachable on purpose.
+      if (!includeExcluded && !exact && NON_IMPLEMENTATION_PURPOSES.includes(design.purpose)) return null;
       return {
         ...calculateMatchScore(exact, aliasMatch),
         ...designSummary(design),
@@ -559,6 +610,10 @@ server.registerTool('figma_get_tree', {
     maxDepth: z.number().int().min(0).optional().describe('Maximum child depth (defaults to 99 when frame or URL node-id is specified, or 3 for whole-file requests)'),
     collapseVectors: z.boolean().default(true).describe('Collapse pure vector/icon subtrees into childCount + vectorCollapsed marker'),
     includeAnnotations: z.boolean().default(false).describe('Inline Dev Mode annotations present on fetched nodes'),
+    platform: z.string().optional().describe('Pick the variant classified for this platform (PC/移动/通用) when several frames match'),
+    theme: z.string().optional().describe('Pick the variant classified with this theme (亮/暗) when several frames match'),
+    group: z.string().optional().describe('Only resolve frames in this business group'),
+    allowNonImplementation: z.boolean().default(false).describe('Fetch the tree even when the match is classified as spec/style-guide/archived (说明/纯样式/废弃)'),
     refresh: z.boolean().default(false).describe('Fetch fresh data instead of using the local one-hour cache'),
     token: z.string().optional().describe('Optional Figma Personal Access Token'),
   },
@@ -653,7 +708,7 @@ server.registerTool('figma_get_annotations', {
 
 server.registerTool('figma_sync_project', {
   title: 'Sync Figma project catalog',
-  description: 'List Figma pages/frames/files and write a sanitized .figma-mcp/catalog.json into the real frontend workspace for fast reference.',
+  description: 'List Figma pages/frames/files, classify each frame (purpose/platform/theme/state/group from its name and size), and write .figma-mcp/catalog.json plus a grouped .figma-mcp/index.md into the real frontend workspace. Read index.md first to tell implementation pages from spec/style-guide frames and PC/mobile/light/dark variants before fetching trees.',
   inputSchema: {
     url: z.string().min(1).describe('Figma design or project URL'),
     workspaceDir: z.string().min(1).describe('Absolute path to the real frontend project root where .figma-mcp should be created'),
@@ -699,21 +754,28 @@ server.registerTool('figma_sync_project', {
   }).filter((design) => design.url && design.name);
 
   const catalog = {
-    version: 1,
+    version: 2,
     updatedAt: now,
     sources,
     designs,
   };
 
   await writeJsonFile(catalogPath, catalog);
+  const indexPath = indexPathFor(workspace);
+  await writeTextFile(indexPath, renderIndexMarkdown(catalog));
   const aliasesPath = aliasesPathFor(workspace);
   const aliasesCreated = await ensureJsonFile(aliasesPath, {});
 
   return jsonResponse({
     workspaceDir: workspace,
     catalogPath,
+    indexPath,
     aliasesPath,
     aliasesCreated,
+    purposeCounts: designs.reduce((counts, design) => {
+      counts[design.purpose] = (counts[design.purpose] ?? 0) + 1;
+      return counts;
+    }, {}),
     includeTypes,
     scannedCount: pages.length,
     designCount: designs.length,
@@ -724,17 +786,22 @@ server.registerTool('figma_sync_project', {
 
 server.registerTool('figma_search_designs', {
   title: 'Search workspace Figma designs',
-  description: 'Search the real frontend workspace .figma-mcp catalog by design/frame name, ID, URL, aliases, or tags.',
+  description: 'Search the real frontend workspace .figma-mcp catalog by design/frame name, ID, URL, aliases, or tags. Filter by classification (purpose/platform/theme/group); spec/style-guide/archived frames are excluded from fuzzy matches unless includeExcluded or a purpose filter is given.',
   inputSchema: {
     query: z.string().min(1).describe('Frame name, design title, alias, tag, URL, ID, or frontend file path to search for'),
     workspaceDir: z.string().min(1).describe('Absolute path to the real frontend project root containing .figma-mcp/catalog.json'),
     limit: z.number().int().min(1).max(100).default(20).describe('Maximum matches to return'),
+    purpose: z.string().optional().describe('Only frames classified with this purpose (实现页/说明/纯样式/组件/状态变体/流程图/素材/废弃)'),
+    platform: z.string().optional().describe('Only frames classified for this platform (PC/移动/通用)'),
+    theme: z.string().optional().describe('Only frames classified with this theme (亮/暗)'),
+    group: z.string().optional().describe('Only frames in this business group (variants of one page share a group)'),
+    includeExcluded: z.boolean().default(false).describe('Include spec/style-guide/archived frames in fuzzy matches'),
   },
-}, async ({ query, workspaceDir, limit }) => {
+}, async ({ query, workspaceDir, limit, purpose, platform, theme, group, includeExcluded }) => {
   const workspace = resolveWorkspaceDir(workspaceDir);
   const catalog = await readWorkspaceCatalog(workspace);
   const aliases = await readWorkspaceAliases(workspace);
-  const matches = searchCatalog(catalog, aliases, query).slice(0, limit ?? 20);
+  const matches = searchCatalog(catalog, aliases, query, { purpose, platform, theme, group, includeExcluded }).slice(0, limit ?? 20);
 
   return jsonResponse({
     workspaceDir: workspace,
@@ -760,11 +827,11 @@ server.registerTool('figma_get_tree_by_name', {
     refresh: z.boolean().default(false).describe('Fetch fresh data instead of using the local one-hour cache'),
     token: z.string().optional().describe('Optional Figma Personal Access Token'),
   },
-}, async ({ name, workspaceDir, withStyle, styleMode, styleType, maxDepth, collapseVectors, includeAnnotations, refresh, token }) => {
+}, async ({ name, workspaceDir, withStyle, styleMode, styleType, maxDepth, collapseVectors, includeAnnotations, platform, theme, group, allowNonImplementation, refresh, token }) => {
   const workspace = resolveWorkspaceDir(workspaceDir);
   const catalog = await readWorkspaceCatalog(workspace);
   const aliases = await readWorkspaceAliases(workspace);
-  const matches = searchCatalog(catalog, aliases, name);
+  const matches = searchCatalog(catalog, aliases, name, { platform, theme, group, includeExcluded: true });
 
   if (matches.length !== 1) {
     return jsonResponse({
@@ -777,6 +844,16 @@ server.registerTool('figma_get_tree_by_name', {
   }
 
   const design = matches[0];
+  if (!allowNonImplementation && NON_IMPLEMENTATION_PURPOSES.includes(design.purpose)) {
+    return jsonResponse({
+      status: 'non_implementation',
+      workspaceDir: workspace,
+      catalogPath: catalogPathFor(workspace),
+      query: cleanString(name),
+      warning: `Matched frame is classified as ${design.purpose} (not an implementation page). Pass allowNonImplementation: true to fetch its tree anyway, or pick another variant with platform/theme/group.`,
+      design: designSummary(design),
+    });
+  }
   const args = buildTreeCliArgs({
     url: design.url,
     frame: design.type !== 'file' ? design.id : undefined,
